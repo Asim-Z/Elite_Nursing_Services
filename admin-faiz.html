@@ -273,7 +273,7 @@
             background: white;
             border-radius: 4px;
             border: 1px solid var(--gray-100);
-            overflow: hidden;
+            overflow-x: auto;
         }
 
         table {
@@ -329,6 +329,8 @@
         }
 
         .badge-unseen { background: #d1fae5; color: #065f46; }
+        .badge-cancelled { background: #fee2e2; color: #991b1b; }
+        .search-input { margin-left: auto; padding: 8px 12px; border: 1px solid var(--gray-300); border-radius: 8px; font: inherit; font-size: 13px; min-width: 220px; }
         .badge-seen { background: var(--gray-100); color: var(--gray-500); }
 
         .btn-seen {
@@ -521,9 +523,12 @@
     <div class="gate-box">
         <h1>Elite Nursing Services</h1>
         <p>Admin access only</p>
-        <input type="password" id="pwd-input" placeholder="Enter password" />
-        <button onclick="checkPassword()">Sign In</button>
-        <p class="gate-error" id="gate-error">Incorrect password. Try again.</p>
+        <form id="login-form">
+            <input type="email" id="email-input" placeholder="Staff email" autocomplete="username" required />
+            <input type="password" id="pwd-input" placeholder="Password" autocomplete="current-password" required />
+            <button type="submit">Sign In</button>
+        </form>
+        <p class="gate-error" id="gate-error" role="alert"></p>
     </div>
 </div>
 
@@ -570,6 +575,8 @@
                 <button class="filter-btn active" onclick="setFilter('all', this)">All</button>
                 <button class="filter-btn" onclick="setFilter('unseen', this)">Unseen</button>
                 <button class="filter-btn" onclick="setFilter('seen', this)">Seen</button>
+                <button class="filter-btn" onclick="setFilter('cancelled', this)">Cancelled</button>
+                <input type="search" id="search-input" class="search-input" placeholder="Search name, service, date..." aria-label="Search bookings" />
             </div>
 
             <div class="table-wrap">
@@ -628,21 +635,15 @@
 </div>
 
 <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-    import { getFirestore, collection, getDocs, doc, setDoc, deleteDoc, writeBatch, query, orderBy, updateDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+    import { app, db, fs, isLocal } from "./js/firebase.js";
+    import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+        from "https://www.gstatic.com/firebasejs/10.11.0/firebase-auth.js";
+    import { cancelBooking, backfillSlots } from "./js/bookings.js";
+    import { escapeHtml, matchesSearch, businessToday } from "./js/scheduling.js";
 
-    const firebaseConfig = {
-        apiKey: "AIzaSyCcentsIM6s8559lCI8_xhO95RinVyIET4",
-        authDomain: "faiz-web-1eb70.firebaseapp.com",
-        projectId: "faiz-web-1eb70",
-        storageBucket: "faiz-web-1eb70.firebasestorage.app",
-        messagingSenderId: "695567261713",
-        appId: "1:695567261713:web:75cb2556e1a985d2bbd1b0",
-        measurementId: "G-R0JPRD4SS8"
-    };
-
-    const app = initializeApp(firebaseConfig);
-    const db = getFirestore(app);
+    const { collection, getDocs, getDoc, doc, writeBatch, query, orderBy, updateDoc } = fs;
+    const auth = getAuth(app);
+    if (isLocal) connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
 
     let allAppointments = [];
     let currentFilter = 'all';
@@ -653,15 +654,13 @@
     let adminNavDate = new Date();
     const monthsArray = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 
-    window.db = db;
-    window.allAppointments = allAppointments;
+    let searchText = '';
 
     async function loadAppointments() {
         try {
             const q = query(collection(db, "bookings"), orderBy("createdAt", "desc"));
             const snapshot = await getDocs(q);
             allAppointments = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-            window.allAppointments = allAppointments;
             renderTable();
             updateStats();
             updateLastRefreshed();
@@ -673,33 +672,67 @@
 
     function renderTable() {
         const tbody = document.getElementById('appointments-body');
-        const filtered = currentFilter === 'all' ? allAppointments
-            : allAppointments.filter(a => currentFilter === 'unseen' ? !a.seen : a.seen);
+        const byFilter = {
+            all: () => true,
+            unseen: a => !a.seen && a.status !== 'cancelled',
+            seen: a => a.seen && a.status !== 'cancelled',
+            cancelled: a => a.status === 'cancelled'
+        }[currentFilter];
+        const filtered = allAppointments.filter(a => byFilter(a) && matchesSearch(a, searchText));
 
         if (filtered.length === 0) {
             tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No appointments found.</td></tr>`;
             return;
         }
 
-        tbody.innerHTML = filtered.map(a => `
-            <tr class="${!a.seen ? 'unseen' : ''}">
-                <td class="name-cell">
-                    ${!a.seen ? '<span class="unseen-dot"></span>' : ''}
-                    ${a.firstName} ${a.lastName}
-                </td>
-                <td>${a.service || '—'}</td>
-                <td>${formatDate(a.date)}<br><span style="color:var(--gray-500);font-size:12px">${a.time || ''}</span></td>
-                <td>${a.email || '—'}<br><span style="color:var(--gray-500);font-size:12px">${a.phone || ''}</span></td>
-                <td style="max-width:180px;color:var(--gray-500);font-size:13px">${a.notes || '—'}</td>
-                <td><span class="badge ${!a.seen ? 'badge-unseen' : 'badge-seen'}">${!a.seen ? 'New' : 'Seen'}</span></td>
+        // Everything here was typed by a visitor, so it is escaped before it goes on the page.
+        tbody.innerHTML = filtered.map(a => {
+            const cancelled = a.status === 'cancelled';
+            const isNew = !a.seen && !cancelled;
+            const [label, badge] = cancelled ? ['Cancelled', 'badge-cancelled'] : isNew ? ['New', 'badge-unseen'] : ['Seen', 'badge-seen'];
+            return `
+            <tr class="${isNew ? 'unseen' : ''}">
+                <td class="name-cell">${isNew ? '<span class="unseen-dot"></span>' : ''}${escapeHtml(a.firstName)} ${escapeHtml(a.lastName)}</td>
+                <td>${escapeHtml(a.service || '—')}</td>
+                <td>${escapeHtml(formatDate(a.date))}<br><span style="color:var(--gray-500);font-size:12px">${escapeHtml(a.time)}</span></td>
+                <td>${escapeHtml(a.email || '—')}<br><span style="color:var(--gray-500);font-size:12px">${escapeHtml(a.phone)}</span></td>
+                <td style="max-width:180px;color:var(--gray-500);font-size:13px">${escapeHtml(a.notes || '—')}</td>
+                <td><span class="badge ${badge}">${label}</span></td>
                 <td>
-                    <button class="btn-seen" onclick="markSeen('${a.id}')" ${a.seen ? 'disabled' : ''}>
-                        ${a.seen ? 'Seen' : 'Mark Seen'}
-                    </button>
+                    <button class="btn-seen" data-action="seen" data-id="${escapeHtml(a.id)}" ${isNew ? '' : 'disabled'}>Mark Seen</button>
+                    <button class="btn-seen" data-action="cancel" data-id="${escapeHtml(a.id)}" ${cancelled ? 'disabled' : ''}>Cancel</button>
                 </td>
-            </tr>
-        `).join('');
+            </tr>`;
+        }).join('');
     }
+
+    document.getElementById('appointments-body').addEventListener('click', async e => {
+        const button = e.target.closest('button[data-action]');
+        if (!button) return;
+        const appt = allAppointments.find(a => a.id === button.dataset.id);
+        if (button.dataset.action === 'cancel'
+            && !confirm(`Cancel ${appt.firstName} ${appt.lastName} on ${formatDate(appt.date)} at ${appt.time}? This reopens the time slot.`)) return;
+        button.disabled = true;
+        try {
+            if (button.dataset.action === 'seen') {
+                await updateDoc(doc(db, "bookings", appt.id), { seen: true });
+            } else {
+                await cancelBooking(fs, db, appt);
+                appt.status = 'cancelled';
+            }
+            appt.seen = true;
+        } catch (err) {
+            console.error(err);
+            alert("That change was not saved. Please try again.");
+        }
+        renderTable();
+        updateStats();
+    });
+
+    document.getElementById('search-input').addEventListener('input', e => {
+        searchText = e.target.value;
+        renderTable();
+    });
 
     function updateStats() {
         const unseen = allAppointments.filter(a => !a.seen).length;
@@ -708,7 +741,7 @@
         document.getElementById('stat-unseen').textContent = unseen;
         document.getElementById('stat-seen').textContent = seen;
         document.getElementById('unseen-summary').textContent =
-            unseen > 0 ? `${unseen} unseen appointment${unseen > 1 ? 's' : ''} need your attention` : 'All appointments reviewed';
+            unseen > 0 ? `${unseen} unseen appointment${unseen > 1 ? 's need' : ' needs'} your attention` : 'All appointments reviewed';
     }
 
     function updateLastRefreshed() {
@@ -722,14 +755,6 @@
         const d = new Date(dateStr + 'T00:00:00');
         return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     }
-
-    window.markSeen = async function(id) {
-        await updateDoc(doc(db, "bookings", id), { seen: true });
-        const appt = allAppointments.find(a => a.id === id);
-        if (appt) appt.seen = true;
-        renderTable();
-        updateStats();
-    };
 
     window.markAllSeen = async function() {
         const unseen = allAppointments.filter(a => !a.seen);
@@ -884,36 +909,48 @@
         }
     };
 
-    window.loadAppointments = loadAppointments;
-</script>
+    // ── Sign-in ──
+    const show = (id, visible, as = 'block') => { document.getElementById(id).style.display = visible ? as : 'none'; };
+    function showError(text) {
+        document.getElementById('gate-error').textContent = text;
+        show('gate-error', Boolean(text));
+    }
 
-<script>
-    const PASSWORD = 'adilasim786';
-
-    function checkPassword() {
-        const val = document.getElementById('pwd-input').value;
-        if (val === PASSWORD) {
-            document.getElementById('gate').style.display = 'none';
-            document.getElementById('panel').style.display = 'block';
-            window.loadAppointments();
-        } else {
-            document.getElementById('gate-error').style.display = 'block';
+    document.getElementById('login-form').addEventListener('submit', async e => {
+        e.preventDefault();
+        showError('');
+        try {
+            await signInWithEmailAndPassword(auth,
+                document.getElementById('email-input').value.trim(), document.getElementById('pwd-input').value);
+        } catch (err) {
+            console.error(err.code);
+            showError(err.code === 'auth/too-many-requests' ? 'Too many attempts. Try again later.' : 'Incorrect email or password.');
         }
-    }
-
-    function logout() {
-        document.getElementById('gate').style.display = 'flex';
-        document.getElementById('panel').style.display = 'none';
         document.getElementById('pwd-input').value = '';
-        document.getElementById('gate-error').style.display = 'none';
-    }
-
-    document.addEventListener('keydown', e => {
-        if (e.key === 'Enter') checkPassword();
     });
 
-    window.checkPassword = checkPassword;
-    window.logout = logout;
+    window.logout = () => signOut(auth);
+
+    onAuthStateChanged(auth, async user => {
+        let staff = false;
+        if (user) {
+            staff = await getDoc(doc(db, "staff", user.uid)).then(d => d.exists(), () => false);
+            if (!staff) {
+                await signOut(auth);
+                showError('This account does not have staff access.');
+                return;
+            }
+        }
+        show('gate', !staff, 'flex');
+        show('panel', staff);
+        if (staff) {
+            await loadAppointments();
+            await backfillSlots(fs, db, allAppointments, businessToday()).catch(err => console.error("Slot sync failed:", err));
+        } else {
+            allAppointments = [];
+            renderTable();
+        }
+    });
 </script>
 
 </body>

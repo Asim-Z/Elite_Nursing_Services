@@ -1,0 +1,58 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function path(col, id) { return /databases/$(database)/documents/$(col)/$(id); }
+
+    // Staff are signed-in users with a document in /staff. Only the Firebase console can add one.
+    function isStaff() {
+      return request.auth != null && exists(path('staff', request.auth.uid));
+    }
+
+    match /staff/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+    }
+
+    match /unavailability/{date} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+
+    // Public list of taken times. Holds no personal details.
+    match /slots/{slotId} {
+      allow read: if true;
+      allow create: if isStaff() || newSlot(request.resource.data);
+      allow update, delete: if isStaff();
+
+      function newSlot(s) {
+        return s.keys().hasOnly(['date', 'time', 'bookingId'])
+          && slotId == s.date + '_' + s.time.replace('[: ]', '')
+          && !exists(path('bookings', s.bookingId))
+          && getAfter(path('bookings', s.bookingId)).data.slotId == slotId;
+      }
+    }
+
+    // Patient details. Anyone can request an appointment, only staff can read them.
+    match /bookings/{id} {
+      allow read, update, delete: if isStaff();
+      allow create: if newBooking(request.resource.data);
+
+      function newBooking(b) {
+        return b.keys().hasOnly(['service', 'date', 'time', 'firstName', 'lastName', 'email', 'phone',
+                                 'address', 'notes', 'slotId', 'status', 'seen', 'createdAt'])
+          && text(b['service'], 100) && text(b.firstName, 100) && text(b.lastName, 100)
+          && text(b.email, 200) && text(b.phone, 40) && text(b.address, 300)
+          && b.notes is string && b.notes.size() <= 2000
+          && b.status == 'active' && b.seen == false
+          && b.time in ['08:30 AM', '10:00 AM', '11:30 AM', '01:00 PM', '02:30 PM', '04:00 PM', '05:30 PM']
+          && b.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && timestamp.date(int(b.date[0:4]), int(b.date[5:7]), int(b.date[8:10])) > request.time
+          && !exists(path('unavailability', b.date))
+          && b.slotId == b.date + '_' + b.time.replace('[: ]', '')
+          && !exists(path('slots', b.slotId))
+          && getAfter(path('slots', b.slotId)).data.bookingId == id;
+      }
+
+      function text(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
+    }
+  }
+}
