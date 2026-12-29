@@ -26,7 +26,7 @@ Checks in the browser give quick feedback. The same limits are enforced again in
 
 ## Run the tests
 
-Needs Node 22+ and Java 21+.
+Needs Node 22+ and Java 25+.
 
 ```bash
 npm install
